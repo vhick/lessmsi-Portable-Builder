@@ -1,0 +1,110 @@
+name: Build lessmsi Portable ZIP and PAF (Auto Latest)
+'on':
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'latest or stable version (e.g. v2.12.10)'
+        type: string
+        default: latest
+      installer_engine:
+        description: 'Installer engine'
+        type: choice
+        options: [custom-nsis, official, both]
+        default: custom-nsis
+      package_revision:
+        description: 'New revision for rebuilds (r1, r2, ...)'
+        type: string
+        default: r1
+      publish:
+        description: 'Publish to GitHub Releases (false = validation only)'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 5 * * 1'
+permissions:
+  contents: read
+concurrency:
+  group: lessmsi-autolatest-release
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.select.outputs.tag }}
+      version: ${{ steps.select.outputs.version }}
+      digest: ${{ steps.select.outputs.digest }}
+      release_tag: ${{ steps.select.outputs.release_tag }}
+      title: ${{ steps.select.outputs.title }}
+      engine: ${{ steps.select.outputs.engine }}
+      revision: ${{ steps.select.outputs.revision }}
+      build: ${{ steps.select.outputs.build }}
+      publish: ${{ steps.select.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Offline integration checks
+        run: python3 -m unittest discover -s tests -p test_lessmsi_auto.py -v
+      - name: Discover official release and decide whether to build
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.release_version || 'latest' }}
+          REQUEST_ENGINE: ${{ github.event_name == 'workflow_dispatch' && inputs.installer_engine || vars.LESSMSI_SCHEDULED_ENGINE || 'custom-nsis' }}
+          REQUEST_REVISION: ${{ github.event_name == 'workflow_dispatch' && inputs.package_revision || vars.LESSMSI_SCHEDULED_REVISION || 'r1' }}
+          REQUEST_PUBLISH: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'schedule' && vars.LESSMSI_SCHEDULED_PUBLISH == 'true') }}
+        run: python3 builder/lessmsi_auto.py discover
+  package:
+    needs: discover
+    if: needs.discover.outputs.build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      LESSMSI_TAG: ${{ needs.discover.outputs.tag }}
+      LESSMSI_SHA256: ${{ needs.discover.outputs.digest }}
+      LESSMSI_ENGINE: ${{ needs.discover.outputs.engine }}
+      LESSMSI_REVISION: ${{ needs.discover.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Rebuild patched lessmsi and validate ZIP
+        shell: pwsh
+        run: python builder/lessmsi_auto.py build
+      - name: Build requested PAF installers
+        id: paf
+        uses: vhick/Portable-Package-Builder@v1.1.1
+        with:
+          source-dir: _work/lessmsiPortable
+          output-dir: _dist
+          engine: ${{ needs.discover.outputs.engine }}
+          running-exe: 'App\LessMsi\lessmsi-gui.exe'
+          package-revision: ${{ needs.discover.outputs.revision }}
+      - name: Verify installer identity and release package set
+        shell: pwsh
+        env:
+          PACKAGE_APP_ID: ${{ steps.paf.outputs.app-id }}
+          PACKAGE_APP_VERSION: ${{ steps.paf.outputs.app-version }}
+        run: python builder/lessmsi_auto.py verify
+      - name: Publish validated packages
+        if: needs.discover.outputs.publish == 'true'
+        uses: vhick/portable-release-publisher@v1.1.1
+        with:
+          files: |
+            _dist/*.zip
+            _dist/*.paf.exe
+          tag: ${{ needs.discover.outputs.release_tag }}
+          release-title: ${{ needs.discover.outputs.title }}
+          prune: 'false'
+          dry-run: 'false'
+      - name: Validation-only summary
+        if: needs.discover.outputs.publish != 'true'
+        shell: pwsh
+        run: Write-Host 'Validation complete; no release or artifact upload was requested.'
